@@ -31,7 +31,7 @@ export async function buildExcludeMap(
   const exclude: ExcludeMap = {};
 
   for (const relativeDir of [...keep].sort(comparePaths)) {
-    if (matches.has(relativeDir)) {
+    if ([...matches].some((match) => relativeDir === match || relativeDir.startsWith(`${match}/`))) {
       continue;
     }
 

@@ -153,12 +153,13 @@ describe('buildExcludeMap', () => {
 
   it('keeps a selected parent fully visible when its child is also selected', async () => {
     const root = createFixture({
-      'env/app/target': {},
+      'env/app/target/deep': {},
+      'env/app/target/other': {},
       'env/app/other': {},
       'shared/tools': {},
     });
 
-    assert.deepEqual(await buildExcludeMap(root, ['env/app', 'env/app/target'], neverAborted), {
+    assert.deepEqual(await buildExcludeMap(root, ['env/app', 'env/app/target/deep'], neverAborted), {
       shared: true,
     });
   });

@@ -117,20 +117,22 @@ async function focusOnFolders(
     return;
   }
 
-  const relativeDirs: string[] = [];
-  for (const uri of selectFocusTargets(clickedUri, selectedUris)) {
-    const relativeDir = await resolveFocusableFolder(workspaceFolder, uri);
-    if (relativeDir === undefined) {
-      return;
+  const targets = selectFocusTargets(clickedUri, selectedUris);
+  const progressLabel = targets.length === 1 ? 'selected folder' : `${targets.length} selected folders`;
+  await withCancellableProgress(`Explorer Folder Filter: focusing on ${progressLabel}`, async (signal) => {
+    const relativeDirs: string[] = [];
+    for (const uri of targets) {
+      const relativeDir = await resolveFocusableFolder(workspaceFolder, uri, signal);
+      if (relativeDir === undefined) {
+        return;
+      }
+
+      relativeDirs.push(relativeDir);
     }
 
-    relativeDirs.push(relativeDir);
-  }
-
-  const label = formatFocusLabel(relativeDirs);
-  await withCancellableProgress(`Explorer Folder Filter: focusing on ${label}`, (signal) =>
-    applyFolderFilter(context, statusBar, workspaceFolder, relativeDirs, label, signal),
-  );
+    const label = formatFocusLabel(relativeDirs);
+    await applyFolderFilter(context, statusBar, workspaceFolder, relativeDirs, label, signal);
+  });
 }
 
 function selectFocusTargets(clickedUri: vscode.Uri, selectedUris: vscode.Uri[] | undefined): vscode.Uri[] {
@@ -153,6 +155,7 @@ function formatFocusLabel(relativeDirs: string[]): string {
 async function resolveFocusableFolder(
   workspaceFolder: vscode.WorkspaceFolder,
   uri: vscode.Uri,
+  signal: AbortSignal,
 ): Promise<string | undefined> {
   const relativeDir = toWorkspaceRelativeDir(workspaceFolder.uri.fsPath, uri.fsPath);
   if (relativeDir === undefined) {
@@ -162,7 +165,28 @@ async function resolveFocusableFolder(
     return undefined;
   }
 
-  const stat = await vscode.workspace.fs.stat(uri);
+  let stat: vscode.FileStat | undefined;
+  const pathParts = relativeDir.split('/');
+  for (let index = 0; index < pathParts.length; index += 1) {
+    if (signal.aborted) {
+      throw new OperationCancelledError();
+    }
+
+    stat = await vscode.workspace.fs.stat(vscode.Uri.joinPath(workspaceFolder.uri, ...pathParts.slice(0, index + 1)));
+    if (signal.aborted) {
+      throw new OperationCancelledError();
+    }
+
+    if ((stat.type & vscode.FileType.SymbolicLink) !== 0) {
+      vscode.window.showWarningMessage(`"${relativeDir}" contains a symbolic link. Select only regular folders.`);
+      return undefined;
+    }
+  }
+
+  if (!stat) {
+    return undefined;
+  }
+
   if ((stat.type & vscode.FileType.Directory) === 0) {
     vscode.window.showWarningMessage(`"${relativeDir}" is not a folder. Select only folders to focus on them.`);
     return undefined;
@@ -215,6 +239,10 @@ async function applyFolderFilter(
     const baseExclude = getActiveFilterBaseExclude(currentWorkspaceFolderExclude, savedExclude);
     const excludeMap = mergeExcludeMaps(baseExclude, generatedExclude);
     try {
+      if (signal.aborted) {
+        throw new OperationCancelledError();
+      }
+
       await updateFilesExclude(filesConfig, excludeMap, vscode.ConfigurationTarget.WorkspaceFolder);
     } catch (error) {
       if (savedExclude === undefined) {
