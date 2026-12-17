@@ -61,6 +61,24 @@ describe('LatestOperationQueue', () => {
     assert.equal(ran, false);
   });
 
+  it('aborts the current operation when cancelCurrent is called', () => {
+    const operations = new LatestOperationQueue();
+    const current = operations.start();
+
+    operations.cancelCurrent();
+
+    assert.equal(current.signal.aborted, true);
+  });
+
+  it('runs an enqueued task even when a later operation starts', async () => {
+    const operations = new LatestOperationQueue();
+    operations.cancelCurrent();
+    const enqueued = operations.enqueue(async () => 'ran');
+    operations.start();
+
+    assert.equal(await enqueued, 'ran');
+  });
+
   it('keeps running later commits after a commit rejects', async () => {
     const operations = new LatestOperationQueue();
     const signal = new AbortController().signal;

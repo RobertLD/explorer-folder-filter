@@ -53,7 +53,7 @@ describe('findMatchingDirs', () => {
     assert.deepEqual(await findMatchingDirs(root, 'target', neverAborted), expected);
   });
 
-  it('skips directories that cannot be read', { skip: process.getuid?.() === 0 }, async () => {
+  it('skips directories that cannot be read', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
     const root = createFixture({
       'locked/target': {},
       'open/target': {},
@@ -164,6 +164,15 @@ describe('buildExcludeMap', () => {
     });
   });
 
+  it('rejects when none of the matching paths exist anymore', async () => {
+    const root = createFixture({
+      'renamed-app': {},
+      'shared/tools': {},
+    });
+
+    await assert.rejects(buildExcludeMap(root, ['app'], neverAborted), /None of the matching folders exist anymore/);
+  });
+
   it('escapes documented VS Code glob syntax in excluded directory names', async () => {
     const root = createFixture({
       'env/app[one]/target': {},
@@ -203,6 +212,15 @@ describe('scan cancellation', () => {
       'a/b/c/d/e/f/target': {},
       'g/h/i/j/k/l/target': {},
     });
+    const controller = new AbortController();
+    const scan = findMatchingDirs(root, 'target', controller.signal);
+    controller.abort();
+
+    await assert.rejects(scan, OperationCancelledError);
+  });
+
+  it('rejects findMatchingDirs when the signal aborts during the last directory read', async () => {
+    const root = createFixture({});
     const controller = new AbortController();
     const scan = findMatchingDirs(root, 'target', controller.signal);
     controller.abort();

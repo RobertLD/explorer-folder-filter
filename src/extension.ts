@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { buildExcludeMap, findMatchingDirs, toWorkspaceRelativeDir, type ExcludeMap } from './filter';
-import { LatestOperationQueue, OperationCancelledError } from './latestOperation';
+import { LatestOperationQueue, OperationCancelledError, throwIfCancelled } from './latestOperation';
 import { StatusBarManager } from './statusBar';
 import {
   getActiveFilterBaseExclude,
@@ -89,16 +89,27 @@ async function promptAndFilter(context: vscode.ExtensionContext, statusBar: Stat
     return;
   }
 
-  await withCancellableProgress(`Explorer Folder Filter: searching for "${query}"`, async (signal) => {
-    const matchingDirs = await findMatchingDirs(workspaceFolder.uri.fsPath, query, signal);
-    if (matchingDirs.length === 0) {
-      vscode.window.showWarningMessage(`No folders found matching "${query}".`);
-      return;
-    }
+  const controller = operations.start();
+  const prepared = await withCancellableProgress(
+    `Explorer Folder Filter: searching for "${query}"`,
+    controller,
+    async (signal) => {
+      const matchingDirs = await findMatchingDirs(workspaceFolder.uri.fsPath, query, signal);
+      if (matchingDirs.length === 0) {
+        vscode.window.showWarningMessage(`No folders found matching "${query}".`);
+        return undefined;
+      }
 
-    await applyFolderFilter(context, statusBar, workspaceFolder, matchingDirs, query, signal);
-    vscode.window.showInformationMessage(`Explorer Folder Filter matched ${matchingDirs.length} folder(s).`);
-  });
+      const generatedExclude = await buildExcludeMap(workspaceFolder.uri.fsPath, matchingDirs, signal);
+      return { matchCount: matchingDirs.length, generatedExclude };
+    },
+  );
+  if (!prepared) {
+    return;
+  }
+
+  await commitFolderFilter(context, statusBar, workspaceFolder, prepared.generatedExclude, query, controller.signal);
+  vscode.window.showInformationMessage(`Explorer Folder Filter matched ${prepared.matchCount} folder(s).`);
 }
 
 async function focusOnFolders(
@@ -119,20 +130,37 @@ async function focusOnFolders(
 
   const targets = selectFocusTargets(clickedUri, selectedUris);
   const progressLabel = targets.length === 1 ? 'selected folder' : `${targets.length} selected folders`;
-  await withCancellableProgress(`Explorer Folder Filter: focusing on ${progressLabel}`, async (signal) => {
-    const relativeDirs: string[] = [];
-    for (const uri of targets) {
-      const relativeDir = await resolveFocusableFolder(workspaceFolder, uri, signal);
-      if (relativeDir === undefined) {
-        return;
+  const controller = operations.start();
+  const prepared = await withCancellableProgress(
+    `Explorer Folder Filter: focusing on ${progressLabel}`,
+    controller,
+    async (signal) => {
+      const relativeDirs: string[] = [];
+      for (const uri of targets) {
+        const relativeDir = await resolveFocusableFolder(workspaceFolder, uri, signal);
+        if (relativeDir === undefined) {
+          return undefined;
+        }
+
+        relativeDirs.push(relativeDir);
       }
 
-      relativeDirs.push(relativeDir);
-    }
+      const generatedExclude = await buildExcludeMap(workspaceFolder.uri.fsPath, relativeDirs, signal);
+      return { label: formatFocusLabel(relativeDirs), generatedExclude };
+    },
+  );
+  if (!prepared) {
+    return;
+  }
 
-    const label = formatFocusLabel(relativeDirs);
-    await applyFolderFilter(context, statusBar, workspaceFolder, relativeDirs, label, signal);
-  });
+  await commitFolderFilter(
+    context,
+    statusBar,
+    workspaceFolder,
+    prepared.generatedExclude,
+    prepared.label,
+    controller.signal,
+  );
 }
 
 function selectFocusTargets(clickedUri: vscode.Uri, selectedUris: vscode.Uri[] | undefined): vscode.Uri[] {
@@ -157,7 +185,11 @@ async function resolveFocusableFolder(
   uri: vscode.Uri,
   signal: AbortSignal,
 ): Promise<string | undefined> {
-  const relativeDir = toWorkspaceRelativeDir(workspaceFolder.uri.fsPath, uri.fsPath);
+  const owningFolder = vscode.workspace.getWorkspaceFolder(uri);
+  const relativeDir =
+    owningFolder?.uri.toString() === workspaceFolder.uri.toString()
+      ? toWorkspaceRelativeDir(workspaceFolder.uri.fsPath, uri.fsPath)
+      : undefined;
   if (relativeDir === undefined) {
     vscode.window.showWarningMessage(
       `Explorer Folder Filter can only focus folders below the root of the first workspace folder (${workspaceFolder.name}).`,
@@ -168,14 +200,9 @@ async function resolveFocusableFolder(
   let stat: vscode.FileStat | undefined;
   const pathParts = relativeDir.split('/');
   for (let index = 0; index < pathParts.length; index += 1) {
-    if (signal.aborted) {
-      throw new OperationCancelledError();
-    }
-
+    throwIfCancelled(signal);
     stat = await vscode.workspace.fs.stat(vscode.Uri.joinPath(workspaceFolder.uri, ...pathParts.slice(0, index + 1)));
-    if (signal.aborted) {
-      throw new OperationCancelledError();
-    }
+    throwIfCancelled(signal);
 
     if ((stat.type & vscode.FileType.SymbolicLink) !== 0) {
       vscode.window.showWarningMessage(`"${relativeDir}" contains a symbolic link. Select only regular folders.`);
@@ -195,12 +222,12 @@ async function resolveFocusableFolder(
   return relativeDir;
 }
 
-async function withCancellableProgress(
+async function withCancellableProgress<T>(
   title: string,
-  task: (signal: AbortSignal) => Promise<void>,
-): Promise<void> {
-  const controller = operations.start();
-  await vscode.window.withProgress(
+  controller: AbortController,
+  task: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  return vscode.window.withProgress(
     {
       location: vscode.ProgressLocation.Notification,
       title,
@@ -209,7 +236,7 @@ async function withCancellableProgress(
     async (_progress, token) => {
       const subscription = token.onCancellationRequested(() => controller.abort());
       try {
-        await task(controller.signal);
+        return await task(controller.signal);
       } finally {
         subscription.dispose();
       }
@@ -217,16 +244,14 @@ async function withCancellableProgress(
   );
 }
 
-async function applyFolderFilter(
+async function commitFolderFilter(
   context: vscode.ExtensionContext,
   statusBar: StatusBarManager,
   workspaceFolder: vscode.WorkspaceFolder,
-  matchingDirs: string[],
+  generatedExclude: ExcludeMap,
   label: string,
   signal: AbortSignal,
 ): Promise<void> {
-  const generatedExclude = await buildExcludeMap(workspaceFolder.uri.fsPath, matchingDirs, signal);
-
   await operations.commit(signal, async () => {
     const filesConfig = getWorkspaceFolderFilesConfig(vscode.workspace, workspaceFolder);
     const currentWorkspaceFolderExclude = getWorkspaceFolderExclude(filesConfig);
@@ -239,10 +264,7 @@ async function applyFolderFilter(
     const baseExclude = getActiveFilterBaseExclude(currentWorkspaceFolderExclude, savedExclude);
     const excludeMap = mergeExcludeMaps(baseExclude, generatedExclude);
     try {
-      if (signal.aborted) {
-        throw new OperationCancelledError();
-      }
-
+      throwIfCancelled(signal);
       await updateFilesExclude(filesConfig, excludeMap, vscode.ConfigurationTarget.WorkspaceFolder);
     } catch (error) {
       if (savedExclude === undefined) {
@@ -261,8 +283,8 @@ async function clearFilterAndUpdateState(
   context: vscode.ExtensionContext,
   statusBar: StatusBarManager,
 ): Promise<void> {
-  const controller = operations.start();
-  await operations.commit(controller.signal, async () => {
+  operations.cancelCurrent();
+  await operations.enqueue(async () => {
     const cleared = await clearFilter(context);
     if (cleared) {
       statusBar.hide();

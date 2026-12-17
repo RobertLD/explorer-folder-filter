@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { OperationCancelledError } from './latestOperation';
+import { throwIfCancelled } from './latestOperation';
 
 const SKIPPED_DIRECTORIES = new Set(['.git', '.vscode', 'node_modules']);
 const MAX_CONCURRENT_DIRECTORY_READS = 16;
@@ -29,9 +29,10 @@ export async function buildExcludeMap(
   const keep = buildKeepSet(matchingPaths);
   const matches = new Set(matchingPaths.map(toPosixPath));
   const exclude: ExcludeMap = {};
+  let foundAnyMatch = false;
 
   for (const relativeDir of [...keep].sort(comparePaths)) {
-    if ([...matches].some((match) => relativeDir === match || relativeDir.startsWith(`${match}/`))) {
+    if (isSelfOrDescendantOfAny(relativeDir, matches)) {
       continue;
     }
 
@@ -42,10 +43,12 @@ export async function buildExcludeMap(
       continue;
     }
 
-    const excludedChildren = children.filter((child) => {
-      const childPath = joinRelativePath(relativeDir, child);
-      return !keep.has(childPath);
-    });
+    const childPaths = children.map((child) => joinRelativePath(relativeDir, child));
+    if (childPaths.some((childPath) => matches.has(childPath))) {
+      foundAnyMatch = true;
+    }
+
+    const excludedChildren = children.filter((_child, index) => !keep.has(childPaths[index]));
 
     if (excludedChildren.length === 0) {
       continue;
@@ -55,7 +58,22 @@ export async function buildExcludeMap(
     exclude[pattern] = true;
   }
 
+  if (!foundAnyMatch) {
+    throw new Error('None of the matching folders exist anymore. The filter was not changed.');
+  }
+
   return exclude;
+}
+
+function isSelfOrDescendantOfAny(relativeDir: string, ancestors: Set<string>): boolean {
+  const parts = relativeDir.split('/');
+  for (let length = parts.length; length > 0; length -= 1) {
+    if (ancestors.has(parts.slice(0, length).join('/'))) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export function toWorkspaceRelativeDir(root: string, directory: string): string | undefined {
@@ -137,13 +155,14 @@ function formatGlobPath(value: string): string {
 }
 
 async function readDirectoryChildren(directory: string, signal: AbortSignal): Promise<fs.Dirent[]> {
-  if (signal.aborted) {
-    throw new OperationCancelledError();
-  }
+  throwIfCancelled(signal);
 
   try {
-    return await fs.promises.readdir(directory, { withFileTypes: true });
+    const entries = await fs.promises.readdir(directory, { withFileTypes: true });
+    throwIfCancelled(signal);
+    return entries;
   } catch (error) {
+    throwIfCancelled(signal);
     if (isIgnorableFileSystemError(error)) {
       return [];
     }
